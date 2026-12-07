@@ -1,0 +1,263 @@
+name: Android Build
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      abi:
+        description: "Target ABI Android"
+        required: true
+        default: "aarch64"
+        type: choice
+        options:
+          - aarch64
+          - all
+      build_type:
+        description: "Tipe build APK"
+        required: true
+        default: "release"
+        type: choice
+        options:
+          - release
+          - debug
+
+jobs:
+  check:
+    name: Frontend Build & Rust Tests
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+
+      - name: Install Linux Tauri test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libgtk-3-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            patchelf
+
+      - name: Install npm packages
+        run: npm ci
+
+      - name: Build frontend
+        run: npm run build
+
+      - name: Run Rust unit tests
+        run: cargo test --manifest-path src-tauri/Cargo.toml
+
+  build-android:
+    name: Build Android APK
+    needs: check
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      NDK_VERSION: "27.0.12077973"
+      BUILD_TOOLS_VERSION: "35.0.0"
+      PLATFORM_VERSION: "android-35"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Setup JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: "temurin"
+          java-version: "17"
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android NDK and Build Tools
+        run: |
+          yes | sdkmanager --licenses > /dev/null || true
+          sdkmanager \
+            "ndk;${{ env.NDK_VERSION }}" \
+            "build-tools;${{ env.BUILD_TOOLS_VERSION }}" \
+            "platforms;${{ env.PLATFORM_VERSION }}"
+          echo "NDK_HOME=${ANDROID_HOME}/ndk/${{ env.NDK_VERSION }}" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_ROOT=${ANDROID_HOME}/ndk/${{ env.NDK_VERSION }}" >> "$GITHUB_ENV"
+
+      - name: Setup Rust Android targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ (inputs.abi == 'all') && 'aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android' || 'aarch64-linux-android' }}
+
+      - name: Cache Cargo Android artifacts
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+          key: android-${{ inputs.abi || 'aarch64' }}
+
+      - name: Cache Gradle
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-${{ hashFiles('package-lock.json', 'src-tauri/Cargo.lock') }}
+          restore-keys: |
+            gradle-${{ runner.os }}-
+
+      - name: Install npm packages and build web assets
+        run: |
+          npm ci
+          npm run build
+
+      - name: Initialize Tauri Android project
+        run: npx tauri android init --ci
+
+      - name: Configure AndroidManifest permissions and keyboard resize
+        run: |
+          python3 - <<'PY'
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+
+          manifest_path = Path("src-tauri/gen/android/app/src/main/AndroidManifest.xml")
+          ns = "http://schemas.android.com/apk/res/android"
+          ET.register_namespace("android", ns)
+          tree = ET.parse(manifest_path)
+          root = tree.getroot()
+
+          existing_perms = {
+              el.attrib.get(f"{{{ns}}}name")
+              for el in root.findall("uses-permission")
+          }
+          for perm in [
+              "android.permission.INTERNET",
+              "android.permission.ACCESS_NETWORK_STATE",
+              "android.permission.RECORD_AUDIO",
+              "android.permission.POST_NOTIFICATIONS",
+          ]:
+              if perm not in existing_perms:
+                  el = ET.Element("uses-permission")
+                  el.set(f"{{{ns}}}name", perm)
+                  root.insert(0, el)
+
+          app_el = root.find("application")
+          if app_el is not None:
+              app_el.set(f"{{{ns}}}usesCleartextTraffic", "true")
+              for act in app_el.findall("activity"):
+                  act.set(f"{{{ns}}}windowSoftInputMode", "adjustResize")
+
+          tree.write(manifest_path, encoding="utf-8", xml_declaration=True)
+          print("Updated AndroidManifest.xml successfully")
+          PY
+
+      - name: Build Android APK
+        run: |
+          ARGS="--apk --split-per-abi"
+          if [ "${{ inputs.abi || 'aarch64' }}" = "all" ]; then
+            ARGS="$ARGS --target aarch64 --target armv7 --target x86_64"
+          else
+            ARGS="$ARGS --target aarch64"
+          fi
+          if [ "${{ inputs.build_type || 'release' }}" = "debug" ]; then
+            ARGS="--debug $ARGS"
+          fi
+          npx tauri android build $ARGS
+
+      - name: Sign and package APK artifacts
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          mkdir -p dist-apk
+          BUILD_TOOLS="${ANDROID_HOME}/build-tools/${{ env.BUILD_TOOLS_VERSION }}"
+          ZIPALIGN="${BUILD_TOOLS}/zipalign"
+          APKSIGNER="${BUILD_TOOLS}/apksigner"
+
+          if [ -n "$KEYSTORE_B64" ]; then
+            printf '%s' "$KEYSTORE_B64" | tr -d '\r\n ' | base64 -d > signing.keystore
+            SIGN_KIND="release-signed"
+          else
+            KEYSTORE_PASS="wahadesk-dev-pass"
+            KEY_ALIAS="wahadesk"
+            KEY_PASS="wahadesk-dev-pass"
+            keytool -genkeypair -v \
+              -keystore signing.keystore \
+              -alias "$KEY_ALIAS" \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -storepass "$KEYSTORE_PASS" -keypass "$KEY_PASS" \
+              -dname "CN=WahaDesk Mobile, O=WahaDesk, C=ID"
+            SIGN_KIND="dev-signed"
+          fi
+
+          APKS=$(find src-tauri/gen/android/app/build/outputs/apk -type f -name "*.apk" ! -name "*androidTest*" | sort)
+          if [ -z "$APKS" ]; then
+            echo "No APK output found!"
+            exit 1
+          fi
+
+          echo "### WahaDesk Mobile APK Build" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "| File | Size | SHA-256 |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| --- | --- | --- |" >> "$GITHUB_STEP_SUMMARY"
+
+          while IFS= read -r apk; do
+            [ -z "$apk" ] && continue
+            base=$(basename "$apk" .apk)
+            aligned="aligned-${base}.apk"
+            out="dist-apk/wahadesk-mobile-${base}-${SIGN_KIND}.apk"
+            "$ZIPALIGN" -f -p 4 "$apk" "$aligned"
+            "$APKSIGNER" sign \
+              --ks signing.keystore \
+              --ks-key-alias "$KEY_ALIAS" \
+              --ks-pass "pass:${KEYSTORE_PASS}" \
+              --key-pass "pass:${KEY_PASS}" \
+              --out "$out" \
+              "$aligned"
+            "$APKSIGNER" verify "$out"
+            rm -f "$aligned" "${out}.idsig"
+            size_mb=$(awk "BEGIN {printf \"%.2f MB\", $(stat -c%s "$out")/1048576}")
+            sha=$(sha256sum "$out" | awk '{print $1}')
+            echo "| $(basename "$out") | ${size_mb} | \`${sha}\` |" >> "$GITHUB_STEP_SUMMARY"
+          done <<< "$APKS"
+          rm -f signing.keystore
+
+      - name: Upload APK artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: wahadesk-mobile-apk-${{ inputs.abi || 'aarch64' }}-${{ inputs.build_type || 'release' }}
+          path: dist-apk/*.apk
+          retention-days: 30
+
+      - name: Publish GitHub Release on tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist-apk/*.apk
+          generate_release_notes: true

@@ -1,0 +1,24 @@
+# Local installer artifact (do not commit binary MSI)
+*.msi
+
+# Dependencies & builds
+node_modules/
+dist/
+dist-ssr/
+
+# Tauri & Rust artifacts
+src-tauri/target/
+src-tauri/gen/
+
+# Android artifacts & keystores
+*.apk
+*.aab
+*.jks
+*.keystore
+keystore.properties
+
+# Temporary inspection / editor / OS files
+.taste-skill/
+.DS_Store
+Thumbs.db
+*.local
