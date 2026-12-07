@@ -96,13 +96,22 @@ jobs:
           distribution: "temurin"
           java-version: "17"
 
-      - name: Setup Android SDK
-        uses: android-actions/setup-android@v3
-
-      - name: Install Android NDK and Build Tools
+      - name: Setup Android SDK, NDK, and Build Tools
         run: |
-          yes | sdkmanager --licenses > /dev/null || true
-          sdkmanager \
+          ANDROID_HOME="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          SDKMANAGER=$(find "$ANDROID_HOME/cmdline-tools" -maxdepth 3 -type f -name sdkmanager | sort -V | tail -n 1)
+          if [ -z "$SDKMANAGER" ]; then
+            echo "sdkmanager not found under $ANDROID_HOME/cmdline-tools"
+            exit 1
+          fi
+          echo "Using sdkmanager: $SDKMANAGER"
+          echo "ANDROID_HOME=$ANDROID_HOME" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$ANDROID_HOME" >> "$GITHUB_ENV"
+          echo "$(dirname "$SDKMANAGER")" >> "$GITHUB_PATH"
+          echo "$ANDROID_HOME/platform-tools" >> "$GITHUB_PATH"
+          yes | "$SDKMANAGER" --licenses > /dev/null || true
+          "$SDKMANAGER" \
+            "platform-tools" \
             "ndk;${{ env.NDK_VERSION }}" \
             "build-tools;${{ env.BUILD_TOOLS_VERSION }}" \
             "platforms;${{ env.PLATFORM_VERSION }}"
@@ -136,7 +145,7 @@ jobs:
           npm run build
 
       - name: Initialize Tauri Android project
-        run: npx tauri android init --ci
+        run: npx tauri android init --ci --skip-targets-install
 
       - name: Configure AndroidManifest permissions and keyboard resize
         run: |
@@ -186,7 +195,7 @@ jobs:
           if [ "${{ inputs.build_type || 'release' }}" = "debug" ]; then
             ARGS="--debug $ARGS"
           fi
-          npx tauri android build $ARGS
+          npx tauri android build --ci $ARGS
 
       - name: Sign and package APK artifacts
         env:
